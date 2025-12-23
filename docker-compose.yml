@@ -1,0 +1,60 @@
+version: '3.8'
+
+services:
+  api-gateway:
+    build:
+      context: .
+      dockerfile: api-gateway/Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - GRPC_HOST=ranking-service
+      - GRPC_PORT=50051
+      - PROTO_PATH=/app/proto/ranking.proto
+    depends_on:
+      - ranking-service
+    networks:
+      - rankflow-net
+
+  ranking-service:
+    build:
+      context: .
+      dockerfile: ranking-service/Dockerfile
+    environment:
+      - GRPC_PORT=50051
+      - POSTGRES_HOST=postgres
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=rankflow
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - rankflow-net
+
+  postgres:
+    image: postgres:14-alpine
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=rankflow
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - rankflow-net
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    networks:
+      - rankflow-net
+
+networks:
+  rankflow-net:
+    driver: bridge
