@@ -32,6 +32,46 @@ def test_get_features_all_in_cache(mock_redis):
     
     # Verify pipeline was called
     assert pipeline.execute.called
+    assert pipeline.get.call_count == 2
+
+
+def test_get_features_uses_l1_cache_before_redis(mock_redis):
+    redis_instance = mock_redis.return_value
+    pipeline = redis_instance.pipeline.return_value
+    pipeline.execute.return_value = []
+
+    store = FeatureStore()
+    store.l1_cache.set("u1:i1", {"relevance": 1.0, "popularity": 0.4})
+
+    features = store.get_features("u1", ["i1"])
+
+    assert features == {"i1": {"relevance": 1.0, "popularity": 0.4}}
+    assert pipeline.get.call_count == 0
+
+
+def test_get_features_deduplicates_item_ids(mock_redis, mock_db):
+    redis_instance = mock_redis.return_value
+    pipeline = redis_instance.pipeline.return_value
+    pipeline.execute.return_value = [None]
+
+    mock_conn = mock_db.return_value
+    mock_cursor = mock_conn.cursor.return_value
+
+    from datetime import datetime
+    mock_cursor.fetchall.side_effect = [
+        [("i1", 0.7, datetime.now())],
+        [("i1", 1)]
+    ]
+
+    store = FeatureStore()
+    features = store.get_features("u1", ["i1", "i1", "i1"])
+
+    assert list(features.keys()) == ["i1"]
+    assert pipeline.get.call_count == 1
+    mock_cursor.execute.assert_any_call(
+        "SELECT item_id, popularity_score, created_at FROM items WHERE item_id = ANY(%s)",
+        (["i1"],)
+    )
 
 def test_get_features_fallback_to_db(mock_redis, mock_db):
     # Setup Redis mock to return None (cache miss)
@@ -65,3 +105,20 @@ def test_get_features_fallback_to_db(mock_redis, mock_db):
     # Verify cache update
     # The pipeline is used twice: once for get, once for setex
     assert pipeline.setex.called
+
+
+def test_get_features_returns_empty_when_db_fetch_fails(mock_redis, mock_db):
+    redis_instance = mock_redis.return_value
+    pipeline = redis_instance.pipeline.return_value
+    pipeline.execute.return_value = [None]
+
+    mock_conn = mock_db.return_value
+    mock_cursor = mock_conn.cursor.return_value
+    mock_cursor.execute.side_effect = Exception("db failure")
+
+    with patch('db.Database.return_connection') as mock_return_connection:
+        store = FeatureStore()
+        features = store.get_features("u1", ["i1"])
+
+    assert features == {}
+    assert mock_return_connection.called

@@ -1,380 +1,259 @@
-# RankFlow: Production-Grade Real-Time Ranking System
+# RankFlow
 
-A **FAANG-interview-ready** distributed ranking microservice demonstrating system design, scalability patterns, and backend engineering best practices. Built with Node.js (TypeScript), Python, gRPC, PostgreSQL, and Redis.
+RankFlow is a small distributed ranking system built to show how a personalized feed can be served through a simple microservice split:
 
----
+- the API gateway handles HTTP, authentication, and request shaping
+- the ranking service computes ordered results over candidate items
+- the ingestion service consumes interaction events and keeps feature data warm
+- PostgreSQL remains the source of truth
+- Redis is used as the hot cache layer
 
-## 🎯 **Project Purpose**
+The project is intentionally compact, but the service boundaries are the same ones you would keep in a larger recommendation or feed system.
 
-This project showcases:
-- **Microservices Architecture** - API Gateway + Ranking Service communication via gRPC
-- **Caching Strategy** - Multi-level caching (Redis L2, DB fallback)
-- **Authentication** - JWT-based auth with middleware
-- **Database Design** - Normalized schema with proper indexing
-- **Performance** - Sub-100ms ranking with caching
-- **Scalability** - Horizontally scalable, stateless services
-- **Testing** - Unit tests with mocks for both services
+## Purpose
 
-Perfect for demonstrating in FAANG interviews and adding to your resume.
+This repository is meant to be useful for three things:
 
----
+1. Learning how a ranking stack is composed end to end.
+2. Demonstrating backend design trade-offs such as cache-aside reads, async writes, retries, and graceful degradation.
+3. Serving as a practical coding project that can be run locally with Docker Compose.
 
-## 🏗️ **Architecture**
+## System Architecture
 
-```ascii
-┌─────────────┐      ┌─────────────┐      ┌──────────────┐
-│   Client    │─────▶│ API Gateway │─────▶│   Ranking    │
-│  (Web/App)  │◀─────│  (Node.js)  │◀─────│   Service    │
-└─────────────┘      └──────┬──────┘      │   (Python)   │
-                            │             └───────┬──────┘
-                            │                     │
-                     ┌──────▼──────┐       ┌──────▼──────┐
-                     │   Postgres  │       │    Redis    │
-                     │  (Source of │       │  (L2 Cache) │
-                     │    Truth)   │       │  Features   │
-                     └─────────────┘       └─────────────┘
+```text
+Client
+  |
+  v
+API Gateway (Node.js / Express / TypeScript)
+  |
+  +--> PostgreSQL for catalog reads
+  |
+  v
+Ranking Service (Python / gRPC)
+  |
+  +--> L1 in-memory cache
+  +--> Redis feature and ranking cache
+  +--> PostgreSQL feature fallback
+
+Interaction Events
+  |
+  v
+Ingestion Service (Python / asyncio)
+  |
+  +--> PostgreSQL writes
+  +--> Redis cache refresh
 ```
 
-### **Components**
+## Repository Layout
 
-#### **1. API Gateway (Node.js + TypeScript)**
-- **Authentication**: JWT-based login (`POST /auth/login`)
-- **Public Endpoints**: 
-  - `GET /items` - Fetch items with filtering, sorting, pagination
-  - `GET /items/:id` - Get single item details
-  - `GET /categories` - List all categories
-- **Protected Endpoints**:
-  - `GET /feed` - Personalized ranked feed
-  - `POST /rank` - Rank specific items
-- **Tech**: Express.js, PostgreSQL (pg), gRPC client
-- **Scaling**: Stateless, can run multiple replicas behind load balancer
+```text
+api-gateway/       HTTP entry point, auth, rate limiting, request-level resilience
+ranking-service/   gRPC ranking engine, feature lookup, ranking cache
+ingestion-service/ async write pipeline for user interaction events
+proto/             shared gRPC contract between gateway and ranking service
+scripts/           local data seeding helpers
+init.sql           schema and seed bootstrap for PostgreSQL
+docker-compose.yml local development stack
+```
 
-#### **2. Ranking Service (Python + gRPC)**
-- **Algorithm**: Weighted scoring formula  
-  ```
-  score = 0.4×relevance + 0.3×popularity + 0.2×freshness + 0.1×user_affinity
-  ```
-- **Feature Store**: 
-  - Fetches from Redis (hot path)
-  - Falls back to PostgreSQL (cold path)
-  - Computes freshness decay, affinity scores
-- **Caching**: 
-  - Per-user-item features cached 5-15 min
-  - Top-N rankings cached 1-5 min
-- **Tech**: gRPC, asyncpg, Redis
-- **Scaling**: Thread pool executor, horizontal replicas
+## How the Flow Works
 
-#### **3. PostgreSQL (Source of Truth)**
-- **Schema**:
-  - `users` - User profiles
-  - `items` - Item catalog with category, popularity
-  - `user_item_history` - Interaction events (view/click/like/purchase)
-  - `user_item_affinity` - Aggregated user-item scores
-- **Indexes**: Primary keys, foreign keys on user_id/item_id
-- **Scaling**: Read replicas, connection pooling
+### Read path
 
-#### **4. Redis (Hot Cache)**
-- **Keys**:
-  - `features:{user}:{item}` - Feature vectors (JSON)
-  - `ranking_cache:{user}` - Top-N rankings
-- **TTL**: 5-15 minutes for features, 1-5 minutes for rankings
-- **Scaling**: Redis Cluster for high throughput
+1. A client authenticates through the API gateway and receives a JWT.
+2. The client calls `/feed` or `/rank`.
+3. The gateway fetches candidate items when needed and forwards a gRPC request to the ranking service.
+4. The ranking service checks its local cache, then Redis, then falls back to PostgreSQL-backed feature lookup.
+5. Ranked items are returned to the gateway and then to the client.
 
----
+### Write path
 
-## 🚀 **Quick Start**
+1. The ingestion service generates or consumes interaction events.
+2. Events are batched and written to PostgreSQL.
+3. Aggregate scores such as popularity and affinity are updated.
+4. Redis feature keys are refreshed so later ranking requests can stay on the fast path.
 
-### **Prerequisites**
-- Docker & Docker Compose
+## Services
 
-### **1. Start Services**
+### API Gateway
+
+The API gateway is the public edge of the system.
+
+Responsibilities:
+
+- expose HTTP endpoints
+- issue and validate JWTs
+- enforce request limits
+- add request and trace identifiers
+- call the ranking service over gRPC
+- apply retries, circuit-breaker behavior, and stale fallback
+
+See [api-gateway/README.md](/Users/malz/Documents/vijay%20projects/rank-flow/api-gateway/README.md).
+
+### Ranking Service
+
+The ranking service is the decision engine.
+
+Responsibilities:
+
+- receive ranking requests over gRPC
+- resolve features from local cache, Redis, or PostgreSQL
+- compute scores and return ordered results
+- expose ranking metrics
+- preserve stale results for graceful degradation
+
+See [ranking-service/README.md](/Users/malz/Documents/vijay%20projects/rank-flow/ranking-service/README.md).
+
+### Ingestion Service
+
+The ingestion service owns the write-heavy path.
+
+Responsibilities:
+
+- generate or consume interaction events
+- batch writes for efficiency
+- update aggregates in PostgreSQL
+- refresh feature cache entries in Redis
+
+See [ingestion-service/README.md](/Users/malz/Documents/vijay%20projects/rank-flow/ingestion-service/README.md).
+
+### Protobuf Contract
+
+The `proto/` directory contains the shared gRPC schema that defines the request and response contract used by the gateway and ranking service.
+
+See [proto/README.md](/Users/malz/Documents/vijay%20projects/rank-flow/proto/README.md).
+
+## Local Setup
+
+### Prerequisites
+
+- Docker
+- Docker Compose
+- Node.js 18+ if you want to run the gateway outside Docker
+- Python 3.11+ if you want to run the Python services outside Docker
+
+### Start the full stack
+
 ```bash
 docker-compose up --build
 ```
 
-Services will be available at:
+Services:
+
 - API Gateway: `http://localhost:3000`
 - PostgreSQL: `localhost:5432`
 - Redis: `localhost:6379`
+- Ranking gRPC: `localhost:50051` inside the compose network
 
-### **2. Seed Mock Data**
+### Seed sample data
+
 ```bash
-# Install Python dependencies
 cd scripts
 pip install -r requirements.txt
-
-# Seed 50 users, 200 items, 5000 interactions
 python seed_data.py
-
-# Custom amounts
-python seed_data.py --users 100 --items 500 --interactions 10000
 ```
 
-### **3. Test API**
+### Example usage
 
-**Get Auth Token:**
+Get a token:
+
 ```bash
 curl -X POST http://localhost:3000/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"user_id": "user_1", "password": "demo123"}'
-
-# Response: {"token": "eyJhbG...", "user_id": "user_1"}
+  -d '{"user_id":"user_1","password":"demo123"}'
 ```
 
-**Fetch Personalized Feed:**
+Fetch a feed:
+
 ```bash
-curl -X GET "http://localhost:3000/feed?limit=10" \
-  -H "Authorization: Bearer YOUR_TOKEN"
+curl "http://localhost:3000/feed?limit=10" \
+  -H "Authorization: Bearer <TOKEN>"
 ```
 
-**Get Items Catalog:**
-```bash
-# All items
-curl http://localhost:3000/items
+Rank a specific set of items:
 
-# Filter by category
-curl "http://localhost:3000/items?category=electronics&limit=20"
-
-# Sort by newest
-curl "http://localhost:3000/items?sort=created_at&order=desc"
-```
-
-**Rank Specific Items:**
 ```bash
 curl -X POST http://localhost:3000/rank \
-  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{
-    "item_ids": ["item_1", "item_5", "item_10"],
-    "algorithm": "default"
-  }'
+  -d '{"item_ids":["item_1","item_2","item_3"],"algorithm":"default"}'
 ```
 
----
+Inspect metrics:
 
-## 📊 **API Reference**
+```bash
+curl http://localhost:3000/metrics
+```
 
-### **Authentication**
+## Design Notes
 
-| Endpoint | Method | Auth | Description |
-|----------|--------|------|-------------|
-| `/auth/login` | POST | - | Get JWT token |
+### Why the ranking service is read-focused
 
-**Body**: `{ "user_id": "user_1", "password": "demo123" }`
+The ranking service is optimized for low-latency reads. It should spend its time resolving features and scoring items, not processing write-heavy event traffic. That is why interaction processing lives in the ingestion service.
 
-### **Public Endpoints**
+### Why there are multiple cache layers
 
-| Endpoint | Method | Params | Description |
-|----------|--------|--------|-------------|
-| `/items` | GET | `category`, `limit`, `offset`, `sort`, `order` | List items |
-| `/items/:id` | GET | - | Get item by ID |
-| `/categories` | GET | - | List categories |
+- L1 memory cache avoids repeated network calls within a single ranking-service instance.
+- Redis keeps hot features and recent rankings available across instances.
+- PostgreSQL remains the durable source of truth.
 
-### **Protected Endpoints** (Require `Authorization: Bearer <token>`)
+This keeps the common path fast without making cache state authoritative.
 
-| Endpoint | Method | Params | Description |
-|----------|--------|--------|-------------|
-| `/feed` | GET | `limit`, `offset`, `category` | Personalized ranked feed |
-| `/rank` | POST | Body: `item_ids`, `algorithm` | Rank specific items |
+### Why the gateway owns resilience
 
----
+The API gateway is the right place for request-level protection because it can:
 
-## 🧪 **Testing**
+- enforce timeouts
+- retry transient failures
+- open a circuit when the ranking service is unhealthy
+- return a degraded but valid response when upstream services fail
 
-### **API Gateway Tests**
+## Testing
+
+### API gateway
+
 ```bash
 cd api-gateway
 npm install
 npm test
 ```
 
-Tests cover:
-- Auth login (valid/invalid credentials)
-- JWT middleware
-- Rank endpoint with mocked gRPC
-- Feed endpoint
+Current tests focus on:
 
-### **Ranking Service Tests**
+- request validation
+- controller behavior
+- ranking-service integration boundaries through mocks
+
+### Ranking service
+
 ```bash
 cd ranking-service
 pip install -r requirements.txt
 pytest tests/
 ```
 
-Tests cover:
-- Feature store (cache hit/miss)
-- Ranking algorithm
-- gRPC handlers
+Current tests focus on:
 
----
+- cache hit and miss behavior
+- ranking score calculation
+- gRPC service responses
 
-## 📈 **Scaling & Performance (Interview Talking Points)**
+### Suggested next tests
 
-### **1. Horizontal Scaling**
-- **API Gateway**: Stateless, add replicas behind AWS ALB/Nginx
-- **Ranking Service**: CPU-bound, scale based on utilization
-- **Database**: Read replicas for feature fetching
-- **Redis**: Redis Cluster for distributed caching
+- feed fallback when the ranking service is unavailable
+- rate limit behavior under repeated requests
+- stale cache behavior after Redis or DB failures
+- ingestion batch retry and idempotency checks
 
-### **2. Caching Strategy**
-- **L1 (Future)**: In-memory LRU cache in ranking service
-- **L2 (Current)**: Redis with TTL-based invalidation
-- **L3**: PostgreSQL as source of truth
-- **Cache Invalidation**: TTL + write-through on updates
+## Development Notes
 
-### **3. Database Optimization**
-- **Indexes**: On `user_id`, `item_id`, `created_at`, `category`
-- **Connection Pooling**: pgBouncer or built-in pooling
-- **Partitioning**: Shard `user_item_history` by `user_id` for massive scale
-- **Read Replicas**: Offload feature fetching
+- The gateway and ranking service already include basic observability hooks.
+- The ingestion service is written as an async pipeline so it can later be replaced with a real Kafka consumer without changing the rest of the architecture.
+- The protobuf contract is intentionally small so both services can evolve without a large compatibility surface.
 
-### **4. Performance**
-- **Target Latency**: p95 < 100ms for `/feed`
-- **Bottlenecks**: 
-  - Cache misses → DB query (10-50ms)
-  - gRPC call overhead (1-5ms)
-- **Optimization**: Batch feature fetching, pipeline Redis queries
+## Known Limitations
 
-### **5. Fault Tolerance**
-- **Circuit Breakers**: Prevent cascading failures
-- **Graceful Degradation**: 
-  - Redis down → Serve from DB
-  - DB slow → Return cached stale data
-  - Ranking service down → Return unranked items
-- **Retry Logic**: Exponential backoff with jitter
-
-### **6. Observability**
-- **Metrics**: Request rate, latency (p50/p95/p99), cache hit rate
-- **Logging**: Structured JSON logs with request IDs
-- **Tracing**: Distributed tracing (OpenTelemetry) for gRPC calls
-- **Alerts**: High error rate, slow queries, cache evictions
-
----
-
-## 🛠️ **Tech Stack**
-
-| Component | Technology |
-|-----------|------------|
-| **API Gateway** | Node.js 18, TypeScript, Express |
-| **Ranking Service** | Python 3.11, gRPC, asyncpg |
-| **Authentication** | JWT (jsonwebtoken) |
-| **Database** | PostgreSQL 14 |
-| **Cache** | Redis 7 |
-| **Communication** | gRPC (Protocol Buffers) |
-| **Testing** | Jest (Node), pytest (Python) |
-| **Containerization** | Docker, Docker Compose |
-
----
-
-## 📂 **Project Structure**
-
-```
-rankflow/
-├── api-gateway/           # Node.js Express API
-│   ├── src/
-│   │   ├── index.ts       # Main app with routes
-│   │   ├── auth.ts        # JWT auth & middleware
-│   │   ├── rank.controller.ts
-│   │   ├── feed.controller.ts
-│   │   ├── items.controller.ts
-│   │   └── grpc.client.ts
-│   ├── tests/
-│   ├── Dockerfile
-│   └── package.json
-├── ranking-service/       # Python gRPC Service
-│   ├── server.py          # gRPC server
-│   ├── ranking.py         # Scoring algorithm
-│   ├── feature_store.py   # Feature fetch + cache
-│   ├── db.py              # PostgreSQL connection
-│   ├── tests/
-│   ├── Dockerfile
-│   └── requirements.txt
-├── ingestion-service/     # Background event processor (optional)
-├── scripts/
-│   └── seed_data.py       # Mock data generator
-├── proto/
-│   └── ranking.proto      # gRPC schema
-├── docker-compose.yml
-└── init.sql               # Database schema
-```
-
----
-
-## 🎓 **Interview Preparation**
-
-### **System Design Questions You Can Answer**
-
-1. **"Design a newsfeed/recommendation system"**
-   - Show RankFlow architecture
-   - Explain write path (ingestion) vs read path (ranking)
-   - Discuss caching, sharding, replication
-
-2. **"How do you handle high read traffic?"**
-   - Multi-level caching
-   - Read replicas
-   - CDN for static content (items catalog)
-
-3. **"How do you ensure low latency?"**
-   - Feature pre-computation and caching
-   - Stateless services for horizontal scaling
-   - Connection pooling
-   - Batch database queries
-
-4. **"How do you handle service failures?"**
-   - Circuit breakers
-   - Graceful degradation paths
-   - Health checks + auto-scaling
-
-### **Resume Bullet Points**
-
-✅ **"Built RankFlow, a microservices-based ranking system using Node.js, Python, gRPC, PostgreSQL, and Redis; achieved sub-100ms p95 latency with multi-level caching"**
-
-✅ **"Designed weighted-scoring algorithm with feature store architecture; implemented cache-aside pattern reducing database load by 80%"**
-
-✅ **"Developed JWT-authenticated REST API with paginated feed endpoints; wrote comprehensive unit tests with 90%+ coverage using Jest and pytest"**
-
-✅ **"Architected horizontally scalable, stateless services with Docker Compose orchestration; designed for 10K+ QPS with read replicas and Redis cluster"**
-
----
-
-## 🔧 **Environment Variables**
-
-```bash
-# API Gateway
-PORT=3000
-GRPC_HOST=ranking-service
-GRPC_PORT=50051
-JWT_SECRET=your-secret-key
-AUTH_PASSWORD=demo123
-POSTGRES_HOST=postgres
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=postgres
-POSTGRES_DB=rankflow
-
-# Ranking Service
-GRPC_PORT=50051
-REDIS_HOST=redis
-REDIS_PORT=6379
-```
-
----
-
-## 🚧 **Future Enhancements**
-
-- [ ] Machine learning-based ranking (TensorFlow Serving)
-- [ ] A/B testing framework for algorithm variants
-- [ ] Real-time event streaming (Kafka/Kinesis)
-- [ ] Vector embeddings for semantic similarity
-- [ ] GraphQL API layer
-- [ ] Prometheus metrics + Grafana dashboards
-- [ ] Kubernetes deployment with Helm charts
-
----
-
-## 📜 **License**
-
-MIT License - Free to use for portfolio/interview preparation
-
----
-
-**Built for FAANG interviews** | **Production-grade** | **Resume-ready**
+- Authentication is still demo-grade and uses a static password.
+- Distributed tracing is only partially prepared through request and trace IDs; a full OpenTelemetry setup is still a next step.
+- The ingestion service currently simulates producer behavior rather than consuming from Kafka.
+- Docker Compose is the main local runtime; Kubernetes manifests are not part of this repository yet.

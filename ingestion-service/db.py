@@ -5,11 +5,8 @@ import asyncpg
 logger = logging.getLogger(__name__)
 _pool: asyncpg.Pool | None = None
 
-
-aSYNC_CONN_ARGS = {
 ASYNC_MIN_SIZE = int(os.getenv("PG_POOL_MIN", "1"))
 ASYNC_MAX_SIZE = int(os.getenv("PG_POOL_MAX", "5"))
-
 
 ASYNC_CONN_ARGS = {
     "user": os.getenv("POSTGRES_USER", "postgres"),
@@ -28,7 +25,10 @@ async def init_pool() -> asyncpg.Pool:
             max_size=ASYNC_MAX_SIZE,
             **ASYNC_CONN_ARGS,
         )
-        logger.info("Asyncpg pool initialized", extra={"host": ASYNC_CONN_ARGS["host"]})
+        logger.info(
+            "Asyncpg pool initialized",
+            extra={"host": ASYNC_CONN_ARGS["host"], "min_size": ASYNC_MIN_SIZE, "max_size": ASYNC_MAX_SIZE},
+        )
     return _pool
 
 

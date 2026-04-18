@@ -53,3 +53,17 @@ def test_rank_items_missing_features():
     # Score = 0.4*1.0 + 0 = 0.4
     results = ranker.rank_items(items_features)
     assert pytest.approx(results[0]['score']) == 0.4
+
+
+def test_rank_items_assigns_sequential_ranks_for_tied_scores():
+    ranker = Ranker()
+    items_features = {
+        "item1": {"relevance": 1.0},
+        "item2": {"relevance": 1.0},
+        "item3": {"relevance": 0.5}
+    }
+
+    results = ranker.rank_items(items_features)
+
+    assert [item["rank"] for item in results] == [1, 2, 3]
+    assert results[0]["score"] == results[1]["score"]

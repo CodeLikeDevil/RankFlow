@@ -2,22 +2,32 @@ syntax = "proto3";
 
 package ranking;
 
+// RankingService exposes the internal ranking API used by the API gateway.
+// The service is intentionally narrow: it receives candidate item ids and
+// returns the same set ordered by score.
 service RankingService {
   rpc Rank (RankRequest) returns (RankResponse) {}
 }
 
+// RankRequest contains the information needed to compute an ordered list for a
+// user over a candidate set.
 message RankRequest {
+  // The user for whom the ranking is being computed.
   string user_id = 1;
+  // Candidate items supplied by the caller.
   repeated string item_ids = 2;
+  // Algorithm label used to select a ranking strategy.
   string algorithm = 3;
 }
 
+// RankedItem is a single scored result.
 message RankedItem {
   string item_id = 1;
   double score = 2;
   int32 rank = 3;
 }
 
+// RankResponse returns ranked items ordered from highest score to lowest.
 message RankResponse {
   repeated RankedItem ranked_items = 1;
 }

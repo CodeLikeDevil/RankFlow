@@ -1,61 +1,140 @@
-# Ingestion Service (RankFlow)
+# Ingestion Service
 
-A production-style, async ingestion pipeline that simulates Kafka/Flink-style consumers feeding ranking signals into Postgres and Redis while keeping the ranking service strictly read-only.
+The ingestion service owns the asynchronous write path in RankFlow. It processes user interaction events, persists them to PostgreSQL in batches, and refreshes the Redis feature cache so ranking requests can stay on a read-optimized path.
 
-## Why async & read-only
-- **Async ingestion** decouples write-heavy event flow from read-heavy ranking. Producers push events; consumers batch and commit to storage without blocking the ranker.
-- **Read-only ranking service** preserves low-latency SLA. It only reads features; all writes happen in ingestion. This mirrors real recsys architectures where online ranking is separated from data pipelines.
-- **Kafka/Flink analogy**: the generator simulates producers, the ingestion loop simulates consumers with batching, retries, and cache writes. Swapping the generator for a real Kafka consumer is straightforward.
+## Purpose
 
-## Data responsibilities
-- **PostgreSQL** (source of truth)
-  - Append to `user_item_history` (idempotent via `event_id` uniqueness).
-  - Increment `items.popularity_score` (per interaction weight).
-  - Upsert `user_item_affinity` aggregates.
-- **Redis** (hot features)
-  - Update `features:{user_id}:{item_id}` JSON with popularity/affinity deltas.
-  - TTL 5–15 minutes; write-through invalidation on updates.
+This service exists so the ranking service does not need to handle write-heavy workloads directly.
 
-## Files
-- `ingest.py` — main async pipeline: batches events, retries with exponential backoff, writes to Postgres/Redis, updates caches.
-- `event_generator.py` — realistic traffic generator with configurable QPS, randomized users/items, weighted interaction types.
-- `db.py` — asyncpg pool management.
-- `redis_client.py` — shared Redis client (async).
-- `models.py` — pydantic model for `InteractionEvent`.
-- `requirements.txt` — dependencies.
+Responsibilities:
 
-## Running locally
+- generate or consume interaction events
+- batch and retry writes
+- update popularity and affinity aggregates
+- refresh Redis feature keys after successful writes
+
+This is the same split you would keep in a larger recommendation system: writes are asynchronous, reads are latency-sensitive.
+
+## Architecture
+
+```text
+event_generator.py
+  |
+  v
+async queue
+  |
+  v
+ingest.py
+  |
+  +--> PostgreSQL batch writes
+  +--> Redis cache refresh
+```
+
+## Main Components
+
+### `ingest.py`
+
+The main pipeline.
+
+Responsibilities:
+
+- pull events from the queue
+- batch by size and flush interval
+- retry failed batches with exponential backoff
+- write durable state first
+- refresh cached feature values after the database transaction succeeds
+
+### `event_generator.py`
+
+A local event source used for simulation and development.
+
+It creates weighted interaction traffic for:
+
+- `view`
+- `click`
+- `like`
+
+### `models.py`
+
+Defines the `InteractionEvent` model used by the pipeline.
+
+### `db.py`
+
+Owns the async PostgreSQL pool for this service.
+
+### `redis_client.py`
+
+Shared Redis client access.
+
+## Data Ownership
+
+### PostgreSQL
+
+The ingestion service writes to:
+
+- `user_item_history` for raw interactions
+- `items.popularity_score` for item-level aggregates
+- `user_item_affinity` for user-item aggregates
+
+### Redis
+
+The ingestion service updates:
+
+- `features:{user_id}:{item_id}`
+
+Those keys are kept warm so the ranking service can reuse them without going back to PostgreSQL on every request.
+
+## How to Run
+
+### With Docker Compose
+
+From the repository root:
+
 ```bash
-# From repo root
-export POSTGRES_HOST=postgres
-export POSTGRES_USER=postgres
-export POSTGRES_PASSWORD=postgres
-export POSTGRES_DB=rankflow
-export REDIS_HOST=redis
+docker-compose up --build
+```
 
-# Optional tuning
-export GENERATOR_QPS=20
-export BATCH_SIZE=50
-export FLUSH_INTERVAL=2.0
-export MAX_RETRIES=5
+### Standalone
 
+```bash
 cd ingestion-service
 pip install -r requirements.txt
 python ingest.py
 ```
 
-## Docker Compose
-`docker-compose.yml` includes `ingestion-service`, sharing Postgres/Redis with the rest of RankFlow. Startup command: `python ingest.py`.
+Common environment variables:
 
-## Interview talking points
-- **Decoupling & SLAs**: write path (ingestion) is async/batched; read path (ranking) stays fast and isolated.
-- **Idempotency**: `event_id` uniqueness prevents double-writes; retries are safe.
-- **Backpressure & batching**: queue + batch size + flush interval manage bursty traffic; mirrors Kafka consumer group behavior.
-- **Cache-aside + invalidation**: Redis feature keys refreshed with TTL; writes setex after DB commit.
-- **Data quality**: per-interaction weights, affinity aggregates, and popularity increments are applied consistently across DB and cache.
-- **Extensibility**: swap generator with Kafka consumer; add DLQ; add schemas (Avro/Protobuf) for contract safety.
+- `POSTGRES_HOST`
+- `POSTGRES_PORT`
+- `POSTGRES_DB`
+- `POSTGRES_USER`
+- `POSTGRES_PASSWORD`
+- `REDIS_HOST`
+- `REDIS_PORT`
+- `GENERATOR_QPS`
+- `BATCH_SIZE`
+- `FLUSH_INTERVAL`
+- `MAX_RETRIES`
 
-## Simulation realism
-- Interaction mix: views > clicks > likes with tunable weights.
-- Users/items chosen from configurable pools; QPS adjustable.
-- Timestamps are UTC ISO-8601 for easy replay/ordering.
+## Design Choices
+
+### Why batching is important here
+
+Interaction traffic is usually high volume and bursty. Batching keeps the write path more efficient and reduces the overhead of many small database operations.
+
+### Why retries are here instead of in the ranking service
+
+Retries on the write path can usually be tolerated as long as idempotency is preserved. Retries on the ranking path are much more sensitive to latency. That is why the retry budget here is more generous.
+
+### Why Redis is updated after the database commit
+
+PostgreSQL is the durable store. Updating Redis after the transaction commits avoids caching state that never became durable.
+
+## Testing Ideas
+
+The repository does not yet include a dedicated ingestion-service test suite, but these are the most useful next tests:
+
+- batch retry behavior
+- idempotent handling of duplicate event ids
+- Redis refresh after successful DB commit
+- no cache write when the DB transaction fails
