@@ -1,11 +1,12 @@
 import os
 import json
 import redis
-import logging
 from db import Database
 from datetime import datetime
+from cache import TTLCache
+from observability import configure_logging, metrics, time_call
 
-logger = logging.getLogger(__name__)
+logger = configure_logging(__name__)
 
 class FeatureStore:
     def __init__(self):
@@ -15,43 +16,68 @@ class FeatureStore:
             db=0,
             decode_responses=True
         )
+        self.l1_cache = TTLCache(
+            max_size=int(os.getenv("FEATURE_L1_CACHE_SIZE", "50000")),
+            ttl_seconds=int(os.getenv("FEATURE_L1_CACHE_TTL_SECONDS", "30"))
+        )
 
     def get_features(self, user_id, item_ids):
         """
         Fetch features for a list of items for a given user.
         Returns a dictionary mapping item_id to feature dict.
         """
+        record_timing = time_call("feature_lookup_duration_ms", {"source": "mixed"})
         features = {}
         missing_items = []
+        deduped_item_ids = list(dict.fromkeys(item_ids))
 
-        # 1. Try fetching from Redis
-        pipeline = self.redis_client.pipeline()
-        for item_id in item_ids:
-            pipeline.get(f"features:{user_id}:{item_id}")
-        
-        results = pipeline.execute()
-
-        for item_id, result in zip(item_ids, results):
-            if result:
-                features[item_id] = json.loads(result)
+        # 1. Try fetching from L1 cache before Redis.
+        for item_id in deduped_item_ids:
+            l1_value = self.l1_cache.get(f"{user_id}:{item_id}")
+            if l1_value:
+                features[item_id] = l1_value
+                metrics.increment("feature_cache_total", {"layer": "l1", "result": "hit"})
             else:
                 missing_items.append(item_id)
+                metrics.increment("feature_cache_total", {"layer": "l1", "result": "miss"})
 
-        # 2. Fetch missing features from PostgreSQL
-        if missing_items:
-            db_features = self._fetch_from_db(user_id, missing_items)
+        # 2. Fetch remaining values from Redis
+        pipeline = self.redis_client.pipeline()
+        for item_id in missing_items:
+            pipeline.get(f"features:{user_id}:{item_id}")
+
+        results = pipeline.execute()
+
+        missing_from_redis = []
+        for item_id, result in zip(missing_items, results):
+            if result:
+                parsed = json.loads(result)
+                features[item_id] = parsed
+                self.l1_cache.set(f"{user_id}:{item_id}", parsed)
+                metrics.increment("feature_cache_total", {"layer": "redis", "result": "hit"})
+            else:
+                missing_from_redis.append(item_id)
+                metrics.increment("feature_cache_total", {"layer": "redis", "result": "miss"})
+
+        # 3. Fetch missing features from PostgreSQL
+        if missing_from_redis:
+            db_features = self._fetch_from_db(user_id, missing_from_redis)
             features.update(db_features)
-            
+
             # Cache the fetched features
             if db_features:
                 pipeline = self.redis_client.pipeline()
                 for item_id, feat in db_features.items():
+                    self.l1_cache.set(f"{user_id}:{item_id}", feat)
                     pipeline.setex(
                         f"features:{user_id}:{item_id}",
                         300, # 5 minutes TTL
                         json.dumps(feat)
                     )
                 pipeline.execute()
+                metrics.increment("feature_cache_total", {"layer": "db", "result": "hit"}, len(db_features))
+
+        record_timing()
 
         return features
 
@@ -63,6 +89,7 @@ class FeatureStore:
         conn = Database.get_connection()
         cursor = conn.cursor()
         fetched_features = {}
+        record_timing = time_call("feature_db_duration_ms", {"query": "item_features"})
 
         try:
             # Fetch item details (popularity, created_at)
@@ -112,8 +139,15 @@ class FeatureStore:
                 }
 
         except Exception as e:
-            logger.error(f"Error fetching from DB: {e}")
+            logger.error(f"Error fetching from DB: {e}", extra={
+                "extra_fields": {
+                    "event": "feature_db_error",
+                    "user_id": user_id,
+                    "item_count": len(item_ids)
+                }
+            })
         finally:
+            record_timing()
             cursor.close()
             Database.return_connection(conn)
 

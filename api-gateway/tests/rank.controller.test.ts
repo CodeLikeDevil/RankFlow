@@ -2,14 +2,12 @@ import request from 'supertest';
 import express from 'express';
 import { rankItems } from '../src/rank.controller';
 
-// Mock the gRPC client
-jest.mock('../src/grpc.client', () => ({
-    client: {
-        Rank: jest.fn()
-    }
+jest.mock('../src/ranking.service', () => ({
+    rankWithResilience: jest.fn(),
+    writeStaleCache: jest.fn()
 }));
 
-import { client } from '../src/grpc.client';
+import { rankWithResilience, writeStaleCache } from '../src/ranking.service';
 
 const app = express();
 app.use(express.json());
@@ -28,10 +26,7 @@ describe('POST /rank', () => {
             ]
         };
 
-        // Mock gRPC success callback
-        (client.Rank as jest.Mock).mockImplementation((req, callback) => {
-            callback(null, mockResponse);
-        });
+        (rankWithResilience as jest.Mock).mockResolvedValue(mockResponse);
 
         const res = await request(app)
             .post('/rank')
@@ -42,14 +37,14 @@ describe('POST /rank', () => {
 
         expect(res.status).toBe(200);
         expect(res.body).toEqual(mockResponse);
-        expect(client.Rank).toHaveBeenCalledWith(
+        expect(rankWithResilience).toHaveBeenCalledWith(
             expect.objectContaining({
                 user_id: 'u1',
                 item_ids: ['i1', 'i2'],
                 algorithm: 'default'
-            }),
-            expect.any(Function)
+            })
         );
+        expect(writeStaleCache).toHaveBeenCalledWith('u1', mockResponse.ranked_items);
     });
 
     it('should return 400 if input is invalid', async () => {
@@ -62,14 +57,11 @@ describe('POST /rank', () => {
 
         expect(res.status).toBe(400);
         expect(res.body).toHaveProperty('error');
-        expect(client.Rank).not.toHaveBeenCalled();
+        expect(rankWithResilience).not.toHaveBeenCalled();
     });
 
-    it('should return 500 if gRPC fails', async () => {
-        // Mock gRPC error callback
-        (client.Rank as jest.Mock).mockImplementation((req, callback) => {
-            callback(new Error('gRPC Error'), null);
-        });
+    it('should return 500 if ranking logic fails', async () => {
+        (rankWithResilience as jest.Mock).mockRejectedValue(new Error('gRPC Error'));
 
         const res = await request(app)
             .post('/rank')
